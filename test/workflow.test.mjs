@@ -39,6 +39,7 @@ function host(t, program = false) {
   const events = {}
   const state = { calls: [], scope: 'local', marked: false, dir }
   const agent = { session: { id: 'one', header: { origin: 'user' } } }
+  const other = { session: { id: 'two', header: { origin: 'user' } } }
   const ctx = {
     skills: { registerProvider() {} },
     deckPhoneBridge: { workflowScope: () => state.scope },
@@ -49,12 +50,14 @@ function host(t, program = false) {
       include(registry) { state.registry = registry },
       get: name => name === (program ? 'cua_run_code' : 'cua'),
       async execute({ agent: caller, calls: [call], signal }) {
-        assert.equal(agent, caller)
+        assert.ok(caller === agent || caller === other)
         signal.throwIfAborted()
         const args = JSON.parse(call.arguments)
         const request = program ? JSON.parse(args.code.split('await tools.cua(')[1].slice(0, -4)) : args
         const { method, params } = request
         state.calls.push(request)
+        if (caller === other && state.beforeSecond) await state.beforeSecond(request, signal)
+        signal.throwIfAborted()
         if (state.simulate) return { results: [{ result: { value: state.simulate(method, params) } }] }
         let value
         switch (method) {
@@ -88,6 +91,9 @@ function host(t, program = false) {
     { agent, name: 'cua', arguments: { method, params } }, { isError, value })
   state.event = type => events['session/event'](agent.session, { type, data: { source: { kind: 'user' } } })
   state.call = args => state.registry.get('android_workflow', agent).execute(args, { agent, signal: new AbortController().signal })
+  state.other = args => state.registry.get('android_workflow', other).execute(args, { agent: other, signal: new AbortController().signal })
+  state.otherEvent = type => events['session/event'](other.session, { type, data: { source: { kind: 'user' } } })
+  state.otherEvent('user/message')
   state.event('user/message')
   return state
 }
@@ -323,4 +329,82 @@ test('favorites survive a rename and a profile reload without changing the execu
   store.remove(app, renamed.name, renamed.revision)
   store.save({ ...plan, name: renamed.name })
   assert.equal(library(dir).list()[0].favorite, false)
+})
+
+for (const program of [false, true]) {
+  test('CUA handles concurrent sessions and step timeouts start after opening: ' + program, async t => {
+    const h = host(t, program)
+    const first = Promise.withResolvers()
+    const waiting = Promise.withResolvers()
+    const grant = Promise.withResolvers()
+    h.read = first.resolve
+    const { revision } = await h.call({ action: 'save', plan })
+    const a = h.call({ action: 'run', app, name: plan.name, revision, watch: { when: { visible: 'never' } } })
+    await first.promise
+    assert.equal((await h.other({ action: 'stop' })).status, 'idle')
+    const target = 'android:10:com.example.second'
+    const methods = []
+    h.beforeSecond = async ({ method, params }) => {
+      methods.push(method)
+      if (method === 'getCapabilities') {
+        waiting.resolve()
+        await grant.promise
+      }
+      if (method === 'getApp') assert.equal(params.selector, target)
+    }
+    const request = { action: 'trial', temporary: true, plan: { ...plan, app: target,
+      steps: [{ ...plan.steps[0], timeoutMs: 25 }] } }
+    const b = h.other(request)
+    await Promise.race([waiting.promise, b.then(result => assert.fail(JSON.stringify(result)))])
+    assert.equal((await h.other({ action: 'status' })).step, 'open')
+    assert.equal((await h.other(request)).reason, 'phone_busy')
+    assert.equal((await h.call({ action: 'status' })).status, 'running')
+    await new Promise(resolve => setTimeout(resolve, 45))
+    assert.deepEqual(methods, ['getCapabilities'])
+    await h.call({ action: 'stop' })
+    assert.equal((await a).status, 'stopped')
+    assert.equal((await h.other({ action: 'status' })).status, 'running')
+    grant.resolve()
+    assert.equal((await b).status, 'completed')
+    assert.deepEqual(methods, ['getCapabilities', 'getApp', 'listWindows', 'getState', 'invoke', 'getState'])
+    assert.equal((await h.other({ action: 'status' })).status, 'idle')
+  })
+}
+
+test('cancelling a blocked call cannot cancel the active session or dispatch later', async t => {
+  for (const action of ['stop', 'turn/end']) {
+    const h = host(t)
+    const first = Promise.withResolvers()
+    const waiting = Promise.withResolvers()
+    h.read = first.resolve
+    const { revision } = await h.call({ action: 'save', plan })
+    const request = { action: 'run', app, name: plan.name, revision }
+    const a = h.call({ ...request, watch: { when: { visible: 'never' } } })
+    await first.promise
+    h.beforeSecond = ({ method }, signal) => new Promise((resolve, reject) => {
+      assert.equal(method, 'getCapabilities')
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      waiting.resolve()
+    })
+    const b = h.other(request)
+    await Promise.race([waiting.promise, b.then(result => assert.fail(JSON.stringify(result)))])
+    if (action === 'stop') await h.other({ action })
+    else h.otherEvent(action)
+    assert.equal((await b).status, 'stopped')
+    assert.equal((await h.call({ action: 'status' })).status, 'running')
+    h.event('turn/end')
+    assert.equal((await a).status, 'stopped')
+    assert.equal(h.calls.some(c => c.method === 'invoke'), false)
+  }
+})
+
+test('a changed revision while awaiting CUA stops before app selection', async t => {
+  const h = host(t)
+  const { revision } = await h.call({ action: 'save', plan })
+  h.beforeSecond = async () => {
+    await h.call({ action: 'save', plan: { ...plan, aliases: [] }, revision })
+  }
+  const result = await h.other({ action: 'run', app, name: plan.name, revision })
+  assert.equal(result.reason, 'revision_conflict')
+  assert.deepEqual(h.calls.map(c => c.method), ['getCapabilities'])
 })
