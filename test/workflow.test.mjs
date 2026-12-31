@@ -42,7 +42,7 @@ function host(t, program = false) {
   const ctx = {
     skills: { registerProvider() {} },
     deckPhoneBridge: { workflowScope: () => state.scope },
-    get: key => key === 'profileContext' ? { dir } : undefined,
+    get: key => key === 'profileContext' ? { dir } : key === 'userQuestions' ? state.questions : undefined,
     on(event, handler) { events[event] = handler },
     effect(effect) { state.dispose = effect() },
     tools: {
@@ -55,6 +55,7 @@ function host(t, program = false) {
         const request = program ? JSON.parse(args.code.split('await tools.cua(')[1].slice(0, -4)) : args
         const { method, params } = request
         state.calls.push(request)
+        if (state.simulate) return { results: [{ result: { value: state.simulate(method, params) } }] }
         let value
         switch (method) {
           case 'getCapabilities':
@@ -83,6 +84,8 @@ function host(t, program = false) {
     },
   }
   apply(ctx)
+  state.receipt = (method, params, value, isError = false) => events['tools/result'](
+    { agent, name: 'cua', arguments: { method, params } }, { isError, value })
   state.event = type => events['session/event'](agent.session, { type, data: { source: { kind: 'user' } } })
   state.call = args => state.registry.get('android_workflow', agent).execute(args, { agent, signal: new AbortController().signal })
   state.event('user/message')
@@ -152,4 +155,176 @@ test('quoted screen content cannot forge a clickable control', () => {
   assert.equal(nodes[0].text, label)
   assert.equal(nodes[0].clickable, false)
   assert.equal(nodes[1].disabled, true)
+})
+
+const click = (text, visible) => ({ op: 'click', text, expect: { visible }, timeoutMs: 10 })
+const multi = { ...plan, steps: [click('我的', '签到'), click('签到', '已签')] }
+
+function pages(h, initial = '我的', next = { 我的: '签到', 签到: '已签' }) {
+  h.page = initial
+  h.clicked = []
+  h.simulate = (method, args) => {
+    switch (method) {
+      case 'getCapabilities': return { platform: 'android', methods: ['findApps','getApp','getState','listWindows','invoke'] }
+      case 'findApps': return [{ id: app }]
+      case 'getApp': return { appHandle: 'h' }
+      case 'listWindows': return [{ windowId: 'w' }]
+      case 'getState': return { appHandle: 'h', windowId: 'w', snapshotId: 's', tree: '[@e1] button "' + h.page + '" (clickable)' }
+      case 'invoke':
+        assert.equal(args.elementId, '@e1')
+        h.clicked.push(h.page)
+        h.page = next[h.page] ?? '未知页面'
+        return { dispatched: true }
+      default: throw Error(method)
+    }
+  }
+}
+
+function decision(h, answer, before = () => {}) {
+  h.asked = 0
+  h.questions = { async ask({ questions: [question], agent, signal }) {
+    h.asked++
+    assert.equal(agent.session.id, 'one')
+    assert.equal(signal.aborted, false)
+    assert.deepEqual(question.options.map(o => o.label), ['保存', '修改后保存', '不保存'])
+    assert.match(question.detail, /签到/)
+    await before(question)
+    return { answers: [{ id: question.id, selected: [answer] }] }
+  } }
+}
+
+for (const [choice, expected] of [['保存', 'saved'], ['不保存', 'declined'], ['修改后保存', 'edit_requested']]) {
+  test('trial asks only after verified execution: ' + choice, async t => {
+    const h = host(t)
+    pages(h)
+    decision(h, choice, async () => {
+      assert.equal(h.page, '已签')
+      assert.equal((await h.call({ action: 'find' })).workflows.length, 0)
+    })
+    const outcome = await h.call({ action: 'trial', plan: multi })
+    assert.equal(outcome.status, 'completed')
+    assert.equal(outcome.learning, expected)
+    const retry = await h.call({ action: 'trial', plan: multi })
+    assert.equal(retry.status, choice === '保存' ? 'existing' : 'already_offered')
+    assert.equal(h.asked, 1)
+    assert.equal((await h.call({ action: 'find' })).workflows.length, Number(choice === '保存'))
+    assert.deepEqual(h.clicked, ['我的', '签到'])
+  })
+}
+
+test('no suggestion for one-off, failure, single action, unverified final click, or saved route', async t => {
+  const h = host(t)
+  decision(h, '保存')
+  for (const args of [
+    { plan: multi, temporary: true },
+    { plan: { ...multi, steps: [click('我的','未到达')] } },
+    { plan: { ...multi, steps: [multi.steps[0]] } },
+    { plan: { ...multi, steps: [multi.steps[0], { op: 'click', text: '签到' }] } },
+  ]) {
+    pages(h)
+    await h.call({ action: 'trial', ...args })
+  }
+  const { revision } = await h.call({ action: 'save', plan: multi })
+  pages(h)
+  const existing = await h.call({ action: 'trial', plan: { ...multi, name: '新版', aliases: [] } })
+  assert.equal(existing.status, 'existing')
+  assert.equal(h.clicked.length, 0)
+  assert.equal((await h.call({ action: 'run', app, name: '打卡', revision })).status, 'completed')
+  assert.equal(h.asked, 0)
+})
+
+test('unavailable questions, cancelled dialogs and conflicts never replay or overwrite', async t => {
+  for (const mode of ['missing', 'cancelled', 'changed', 'disconnect', 'timeout']) {
+    const h = host(t)
+    pages(h)
+    if (mode !== 'missing') decision(h, '保存', async () => {
+      if (mode === 'cancelled') h.event('turn/end')
+      if (mode === 'changed') await h.call({ action: 'save', plan })
+      if (mode === 'disconnect') h.scope = { signal: new AbortController().signal }
+      if (mode === 'timeout') throw Error('timeout')
+    })
+    const result = await h.call({ action: 'trial', plan: multi })
+    assert.equal(result.status, 'completed')
+    assert.equal(result.learning, mode === 'missing' ? 'ask_in_chat' : mode === 'changed' ? 'existing' : 'not_saved')
+    assert.equal(h.clicked.length, 2)
+    h.event('user/message')
+    h.scope = 'local'
+    const saved = (await h.call({ action: 'find' })).workflows
+    assert.equal(saved.length, Number(mode === 'changed'))
+    if (saved.length) assert.deepEqual((await h.call({ action: 'show', app, name: '签到' })).plan, plan)
+  }
+})
+
+test('exploration needs current-turn receipts and a fresh final observation, never replays', async t => {
+  const h = host(t)
+  pages(h, '已签')
+  decision(h, '保存')
+  const ask = () => h.call({ action: 'suggest', plan: multi })
+  assert.equal((await ask()).reason, 'unverified_exploration')
+  const params = { appHandle: 'h', windowId: 'w' }
+  h.receipt('getApp', { selector: app }, { appHandle: 'h' })
+  for (let i = 0; i < 2; i++) {
+    h.receipt('getState', params, { ...params, snapshotId: 's' })
+    h.receipt('invoke', params, { dispatched: true })
+  }
+  h.receipt('getState', params, { ...params, snapshotId: 's' })
+  assert.equal((await ask()).learning, 'saved')
+  assert.deepEqual(h.calls.map(r => r.method), ['getState'])
+  assert.equal(h.asked, 1)
+})
+
+test('permanent correction edits the original and preserves aliases across turns', async t => {
+  const h = host(t)
+  const { revision } = await h.call({ action: 'save', plan: multi })
+  pages(h)
+  await h.call({ action: 'run', app, name: '打卡', revision })
+  h.event('turn/end')
+  h.event('user/message')
+  const recent = await h.call({ action: 'show' })
+  assert.equal(recent.name, '签到')
+  const edit = { action: 'revise', app, name: '打卡', index: 0, remove: 1, steps: [click('会员','签到')], revision }
+  assert.equal((await h.call(edit)).reason, 'permanent_change_required')
+  const updated = await h.call({ ...edit, permanent: true })
+  assert.equal(updated.status, 'updated')
+  assert.equal((await h.call({ ...edit, permanent: true })).reason, 'revision_conflict')
+  assert.deepEqual((await h.call({ action: 'show' })).plan, { ...multi, steps: [...edit.steps, multi.steps[1]] })
+  assert.deepEqual(h.clicked, ['我的', '签到'])
+  assert.equal((await h.call({ action: 'find' })).workflows.length, 1)
+})
+
+test('repair only inserts verified navigation, with no replay of the prefix', async t => {
+  const h = host(t)
+  const old = { ...multi, steps: [click('首页','会员中心'), click('签到','已签')] }
+  const { revision } = await h.call({ action: 'save', plan: old })
+  pages(h, '首页', { 首页: '会员中心', 会员中心: '签到', 签到: '已签' })
+  const base = { app, name: '打卡', revision }
+  const repair = { ...base, action: 'repair', via: ['会员中心'] }
+  assert.equal((await h.call(repair)).reason, 'repair_not_available')
+  const failure = await h.call({ ...base, action: 'run' })
+  assert.equal(failure.missingStep, 1)
+  const outcome = await h.call(repair)
+  assert.equal(outcome.learning, 'updated')
+  assert.deepEqual(h.clicked, ['首页', '会员中心', '签到'])
+  const current = await h.call({ action: 'show' })
+  assert.equal(current.name, '签到')
+  assert.equal(current.plan.steps[1].text, '会员中心')
+  assert.deepEqual(current.plan.steps[2], old.steps[1])
+  assert.deepEqual(current.aliases, old.aliases)
+})
+
+test('transient recovery, failed verification and turn changes preserve the old revision', async t => {
+  for (const mode of ['late', 'turn', 'failed', 'uncertain']) {
+    const h = host(t)
+    const original = { ...plan, steps: [click('签到','已签')] }
+    const { revision } = await h.call({ action: 'save', plan: original })
+    pages(h, mode === 'uncertain' ? '签到' : '会员中心', { 会员中心: '签到' })
+    const args = { app, name: '签到', revision }
+    await h.call({ ...args, action: 'run' })
+    if (mode === 'turn') { h.event('turn/end'); h.event('user/message') }
+    if (mode === 'late') h.page = '签到'
+    const result = await h.call({ ...args, action: 'repair', via: ['会员中心'] })
+    assert.notEqual(result.learning, 'updated')
+    assert.deepEqual((await h.call({ action: 'show', app, name: '签到' })).plan, original)
+    if (mode === 'uncertain') assert.deepEqual(h.clicked, ['签到'])
+  }
 })
