@@ -41,6 +41,8 @@ function host(t, program = false) {
   const agent = { session: { id: 'one', header: { origin: 'user' } } }
   const other = { session: { id: 'two', header: { origin: 'user' } } }
   const ctx = {
+    computerUse: { providerName: 'dsh-cua' },
+    inject(keys, use) { if (keys.includes('cuaEnabled')) use(this) },
     skills: { registerProvider() {} },
     deckPhoneBridge: { workflowScope: () => state.scope },
     get: key => key === 'profileContext' ? { dir } : undefined,

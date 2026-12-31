@@ -1,6 +1,6 @@
 {
   "name": "dsh-deck-workflow",
-  "version": "0.1.0-dev.7",
+  "version": "0.1.0-dev.8",
   "description": "Save and replay Android workflows and watch screen conditions through DSH Deck Computer Use",
   "license": "Apache-2.0",
   "author": "MeiXu6693",

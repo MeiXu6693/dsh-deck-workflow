@@ -16,6 +16,8 @@ test('one lazy skill for main sessions, withdrawn on unload', async () => {
   const control = new AbortController()
   const providers = []
   apply({
+    computerUse: { providerName: 'dsh-cua' },
+    inject(keys, use) { if (keys.includes('cuaEnabled')) use(this) },
     skills: { registerProvider: factory => providers.push(factory(control)) },
     deckPhoneBridge: { workflowScope: () => 'local' },
     get() {}, on() {}, effect() {}, tools: { include() {} },
@@ -51,7 +53,7 @@ test('settings only manage the current library and cannot execute or replay stal
   registerSettings({
     inject(_, callback) { callback({ connection: { fetch: { register(spec) { route = spec } } } }) },
     deckPhoneBridge: { workflowScope: id => id === 'one' && current },
-  }, scope => scope, () => false)
+  }, scope => scope, () => false, () => true)
   assert.deepEqual(route.methods, ['POST'])
   const send = async (action, opts) => (await route.fetch(new Request('https://example.org' + route.path, {
     method: 'POST', headers: { 'content-type': 'application/json' },
@@ -70,4 +72,63 @@ test('settings only manage the current library and cannot execute or replay stal
   current = store
   assert.deepEqual((await send('delete', { id, ...updated.items[0] })).items, [])
   assert.equal((await send('list', { sessionId: 'other' })).error, 'unavailable')
+})
+
+test('the library survives Computer Use cycles, while old tools and skills stay withdrawn', async () => {
+  let activate, route, tools, skill
+  const connection = { signal: new AbortController().signal }
+  const agent = { session: { id: 'main' } }
+  const root = {
+    get() {},
+    deckPhoneBridge: { workflowScope: () => connection },
+    inject(keys, fn) {
+      if (keys.includes('connection')) fn({ connection: { fetch: { register(spec) { route = spec } } } })
+      else {
+        assert.ok(keys.includes('cuaEnabled') && keys.includes('computerUse'))
+        activate = () => {
+          let stop
+          const scope = {
+            ...root, computerUse: { providerName: 'dsh-cua' },
+            on(name, listener) {
+              if (name === 'session/event') listener(agent.session, { type: 'user/message', data: { source: { kind: 'user' } } })
+            },
+            effect(fn) { stop = fn() },
+            skills: { registerProvider(factory) { skill = factory(new AbortController()) } },
+            tools: { include(registry) { tools = registry } },
+          }
+          fn(scope)
+          return stop
+        }
+      }
+    },
+  }
+  apply(root)
+  const send = async (action, opts) => (await route.fetch(new Request('https://example.org' + route.path, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId: 'main', action, ...opts }),
+  }))).json()
+  assert.equal((await send('list')).canRun, false)
+  assert.equal(tools, undefined)
+  const stop = activate()
+  const tool = tools.get('android_workflow', agent)
+  const plan = { app: 'android:0:example.shop', name: '签到', steps: [{ op: 'back' }] }
+  const exec = { agent, signal: new AbortController().signal }
+  await tool.execute({ action: 'save', plan }, exec)
+  const { id, items: [item], canRun } = await send('list')
+  assert.equal(canRun, true)
+  const old = tools
+  stop()
+  assert.equal((await send('read', { id, ...item })).canRun, false)
+  assert.equal((await send('favorite', { id, ...item, favorite: true })).items[0].favorite, true)
+  const updated = await send('update', { id, ...item, plan: { ...plan, name: '新签到' } })
+  assert.equal(updated.items[0].name, '新签到')
+  assert.deepEqual(old.getAll(agent), [])
+  assert.deepEqual(await skill.list({ scope: agent }), [])
+  assert.equal((await tool.execute({ action: 'find' }, exec)).reason, 'interactive_phone_required')
+  const stopAgain = activate()
+  assert.equal((await send('list')).canRun, true)
+  assert.equal(tools.getAll(agent).length, 1)
+  assert.deepEqual(old.getAll(agent), [])
+  stopAgain()
+  assert.deepEqual((await send('delete', { id, ...updated.items[0] })).items, [])
 })
