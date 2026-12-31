@@ -42,7 +42,7 @@ function host(t, program = false) {
   const ctx = {
     skills: { registerProvider() {} },
     deckPhoneBridge: { workflowScope: () => state.scope },
-    get: key => key === 'profileContext' ? { dir } : key === 'userQuestions' ? state.questions : undefined,
+    get: key => key === 'profileContext' ? { dir } : undefined,
     on(event, handler) { events[event] = handler },
     effect(effect) { state.dispose = effect() },
     tools: {
@@ -180,41 +180,33 @@ function pages(h, initial = '我的', next = { 我的: '签到', 签到: '已签
   }
 }
 
-function decision(h, answer, before = () => {}) {
-  h.asked = 0
-  h.questions = { async ask({ questions: [question], agent, signal }) {
-    h.asked++
-    assert.equal(agent.session.id, 'one')
-    assert.equal(signal.aborted, false)
-    assert.deepEqual(question.options.map(o => o.label), ['保存', '修改后保存', '不保存'])
-    assert.match(question.detail, /签到/)
-    await before(question)
-    return { answers: [{ id: question.id, selected: [answer] }] }
-  } }
-}
-
-for (const [choice, expected] of [['保存', 'saved'], ['不保存', 'declined'], ['修改后保存', 'edit_requested']]) {
-  test('trial asks only after verified execution: ' + choice, async t => {
+for (const reply of ['confirm', 'ignore', 'edit']) {
+  test('chat-only suggestion waits for another user message: ' + reply, async t => {
     const h = host(t)
     pages(h)
-    decision(h, choice, async () => {
-      assert.equal(h.page, '已签')
-      assert.equal((await h.call({ action: 'find' })).workflows.length, 0)
-    })
-    const outcome = await h.call({ action: 'trial', plan: multi })
+    const trial = { action: 'trial', plan: multi }
+    const outcome = await h.call(trial)
     assert.equal(outcome.status, 'completed')
-    assert.equal(outcome.learning, expected)
-    const retry = await h.call({ action: 'trial', plan: multi })
-    assert.equal(retry.status, choice === '保存' ? 'existing' : 'already_offered')
-    assert.equal(h.asked, 1)
-    assert.equal((await h.call({ action: 'find' })).workflows.length, Number(choice === '保存'))
+    assert.equal(outcome.learning, 'ask_in_chat')
+    assert.equal(outcome.question, '是否记住这个操作流程？以后你只需要说「签到」，我就可以直接执行。')
+    assert.equal((await h.call(trial)).status, 'already_offered')
+    assert.equal((await h.call({ action: 'confirm' })).reason, 'no_pending_workflow')
+    assert.equal((await h.call({ action: 'save', plan: multi })).reason, 'await_user_reply')
+    assert.equal((await h.call({ action: 'find' })).workflows.length, 0)
+    h.event('turn/end')
+    h.event('user/message')
+    if (reply === 'confirm') assert.equal((await h.call({ action: 'confirm' })).status, 'saved')
+    if (reply === 'edit') await h.call({ action: 'save', plan })
+    if (reply === 'ignore') h.event('user/message')
+    assert.equal((await h.call({ action: 'confirm' })).reason, 'no_pending_workflow')
+    assert.equal((await h.call({ action: 'find' })).workflows.length, Number(reply !== 'ignore'))
+    if (reply !== 'ignore') assert.deepEqual((await h.call({ action: 'show' })).plan, reply === 'edit' ? plan : multi)
     assert.deepEqual(h.clicked, ['我的', '签到'])
   })
 }
 
 test('no suggestion for one-off, failure, single action, unverified final click, or saved route', async t => {
   const h = host(t)
-  decision(h, '保存')
   for (const args of [
     { plan: multi, temporary: true },
     { plan: { ...multi, steps: [click('我的','未到达')] } },
@@ -222,7 +214,7 @@ test('no suggestion for one-off, failure, single action, unverified final click,
     { plan: { ...multi, steps: [multi.steps[0], { op: 'click', text: '签到' }] } },
   ]) {
     pages(h)
-    await h.call({ action: 'trial', ...args })
+    assert.equal((await h.call({ action: 'trial', ...args })).learning, undefined)
   }
   const { revision } = await h.call({ action: 'save', plan: multi })
   pages(h)
@@ -230,35 +222,24 @@ test('no suggestion for one-off, failure, single action, unverified final click,
   assert.equal(existing.status, 'existing')
   assert.equal(h.clicked.length, 0)
   assert.equal((await h.call({ action: 'run', app, name: '打卡', revision })).status, 'completed')
-  assert.equal(h.asked, 0)
 })
 
-test('unavailable questions, cancelled dialogs and conflicts never replay or overwrite', async t => {
-  for (const mode of ['missing', 'cancelled', 'changed', 'disconnect', 'timeout']) {
+test('chat confirmation is scoped and expires on interruption', async t => {
+  for (const mode of ['interrupt', 'disconnect']) {
     const h = host(t)
     pages(h)
-    if (mode !== 'missing') decision(h, '保存', async () => {
-      if (mode === 'cancelled') h.event('turn/end')
-      if (mode === 'changed') await h.call({ action: 'save', plan })
-      if (mode === 'disconnect') h.scope = { signal: new AbortController().signal }
-      if (mode === 'timeout') throw Error('timeout')
-    })
-    const result = await h.call({ action: 'trial', plan: multi })
-    assert.equal(result.status, 'completed')
-    assert.equal(result.learning, mode === 'missing' ? 'ask_in_chat' : mode === 'changed' ? 'existing' : 'not_saved')
-    assert.equal(h.clicked.length, 2)
+    await h.call({ action: 'trial', plan: multi })
+    if (mode === 'interrupt') h.event('turn/interrupted')
+    else h.scope = { signal: new AbortController().signal }
     h.event('user/message')
-    h.scope = 'local'
-    const saved = (await h.call({ action: 'find' })).workflows
-    assert.equal(saved.length, Number(mode === 'changed'))
-    if (saved.length) assert.deepEqual((await h.call({ action: 'show', app, name: '签到' })).plan, plan)
+    assert.equal((await h.call({ action: 'confirm' })).reason, 'no_pending_workflow')
+    assert.equal((await h.call({ action: 'find' })).workflows.length, 0)
   }
 })
 
 test('exploration needs current-turn receipts and a fresh final observation, never replays', async t => {
   const h = host(t)
   pages(h, '已签')
-  decision(h, '保存')
   const ask = () => h.call({ action: 'suggest', plan: multi })
   assert.equal((await ask()).reason, 'unverified_exploration')
   const params = { appHandle: 'h', windowId: 'w' }
@@ -268,9 +249,8 @@ test('exploration needs current-turn receipts and a fresh final observation, nev
     h.receipt('invoke', params, { dispatched: true })
   }
   h.receipt('getState', params, { ...params, snapshotId: 's' })
-  assert.equal((await ask()).learning, 'saved')
+  assert.equal((await ask()).learning, 'ask_in_chat')
   assert.deepEqual(h.calls.map(r => r.method), ['getState'])
-  assert.equal(h.asked, 1)
 })
 
 test('permanent correction edits the original and preserves aliases across turns', async t => {
