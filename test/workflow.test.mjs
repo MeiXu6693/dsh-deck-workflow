@@ -308,3 +308,19 @@ test('transient recovery, failed verification and turn changes preserve the old 
     if (mode === 'uncertain') assert.deepEqual(h.clicked, ['签到'])
   }
 })
+
+test('favorites survive a rename and a profile reload without changing the executable revision', t => {
+  const dir = temp(t)
+  const store = library(dir)
+  const { revision } = store.save(plan)
+  store.favorite(app, plan.name, revision, true)
+  assert.equal(library(dir).list()[0].favorite, true)
+  assert.equal(store.find(app)[0].revision, revision)
+  const renamed = store.save({ ...plan, name: '每日签到' }, revision, plan.name)
+  assert.equal(library(dir).list()[0].favorite, true)
+  assert.throws(() => store.get(app, plan.name), /not_found/)
+  assert.throws(() => store.favorite(app, renamed.name, revision, false), /revision_conflict/)
+  store.remove(app, renamed.name, renamed.revision)
+  store.save({ ...plan, name: renamed.name })
+  assert.equal(library(dir).list()[0].favorite, false)
+})
