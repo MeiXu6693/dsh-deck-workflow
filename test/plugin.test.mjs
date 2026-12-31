@@ -15,7 +15,11 @@ test('package and Cordis mount agree', () => {
 test('one lazy skill for main sessions, withdrawn on unload', async () => {
   const control = new AbortController()
   const providers = []
-  apply({ skills: { registerProvider: factory => providers.push(factory(control)) } })
+  apply({
+    skills: { registerProvider: factory => providers.push(factory(control)) },
+    deckPhoneBridge: { workflowScope: () => 'local' },
+    get() {}, on() {}, effect() {}, tools: { include() {} },
+  })
   assert.equal(providers.length, 1)
   const [provider] = providers
   const main = { scope: { session: { id: 'main' } } }
