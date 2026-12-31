@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-deck-workflow
+      name: dsh-deck-workflow
+      inject: [skills, deckPhoneBridge, cuaEnabled, computerUse]
