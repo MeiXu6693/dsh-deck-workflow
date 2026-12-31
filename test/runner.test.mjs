@@ -120,7 +120,7 @@ test('runtime input parameters, scroll, back, wait, and explicit recovery positi
   assert.doesNotMatch(JSON.stringify(result), /输入内容/)
 })
 
-test('reject executable, unbounded, malformed and cross-app steps before use', () => {
+test('reject executable, unbounded, malformed and inexact app steps before use', () => {
   for (const s of [{ op: 'javascript' }, { op: 'break' }, { op: 'repeat', steps: [click('A')] },
     { op: 'input', value: 'secret' }, { op: 'wait', ms: -1 }, { op: 'click', text: 'a', x: 7 },
     { op: 'open', app: 'other' }, { op: 'if', when: {}, then: [] }, { op: 'constructor' }]) {

@@ -65,7 +65,15 @@ test('settings only manage the current library and cannot execute or replay stal
   assert.equal((await send('run', { id, ...item })).error, 'invalid_arguments')
   assert.equal((await send('favorite', { id, ...item, favorite: true })).items[0].favorite, true)
   assert.deepEqual((await send('read', { id, ...item })).plan, plan)
-  const updated = await send('update', { id, ...item, plan: { ...plan, steps: [{ op: 'back' }] } })
+  const other = 'android:10:example.shop'
+  const revised = { ...plan, steps: [{ op: 'open', app: other }, { op: 'back' }] }
+  const invalid = { ...plan, steps: [{ op: 'open', app: 'example.shop' }] }
+  assert.equal((await send('update', { id, ...item, plan: invalid })).error, 'invalid_plan')
+  assert.equal((await send('update', { id, ...item, plan: { ...revised, app: other } })).error, 'invalid_arguments')
+  const updated = await send('update', { id, ...item, plan: revised })
+  assert.deepEqual(updated.items[0].apps, [plan.app, other])
+  assert.equal(updated.items[0].favorite, true)
+  assert.deepEqual((await send('read', { id, ...updated.items[0] })).plan, revised)
   assert.equal((await send('delete', { id, ...item })).error, 'revision_conflict')
   current = library()
   assert.equal((await send('delete', { id, ...updated.items[0] })).error, 'scope_changed')

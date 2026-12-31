@@ -60,9 +60,9 @@ function host(t, program = false) {
         state.calls.push(request)
         if (caller === other && state.beforeSecond) await state.beforeSecond(request, signal)
         signal.throwIfAborted()
-        if (state.simulate) return { results: [{ result: { value: state.simulate(method, params) } }] }
         let value
-        switch (method) {
+        if (state.simulate) value = await state.simulate(method, params, signal)
+        else switch (method) {
           case 'getCapabilities':
             value = { platform: 'android', methods: ['findApps','getApp','getState','listWindows','invoke','setValue'] }
             break
@@ -409,4 +409,197 @@ test('a changed revision while awaiting CUA stops before app selection', async t
   const result = await h.other({ action: 'run', app, name: plan.name, revision })
   assert.equal(result.reason, 'revision_conflict')
   assert.deepEqual(h.calls.map(c => c.method), ['getCapabilities'])
+})
+
+const secondApp = 'android:10:com.example.calendar'
+const switchApp = { op: 'open', app: secondApp, expect: { visible: '日历' }, timeoutMs: 20 }
+const combined = { ...plan, steps: [click('签到', '已签'), switchApp, click('日历', '本周')] }
+
+function twoApps(h) {
+  const screens = new Map([[app, '签到'], [secondApp, '日历']])
+  const targets = new Map()
+  const tapped = []
+  let selection = 0, snapshot = 0, active
+  h.simulate = async (method, params, signal) => {
+    if (method === 'getCapabilities') return { platform: 'android', methods: ['getApp', 'getState', 'listWindows', 'invoke'] }
+    if (method === 'getApp') {
+      await h.select?.(params.selector, signal)
+      active = params.selector
+      assert.ok(screens.has(active))
+      const appHandle = 'app-' + ++selection
+      targets.set(appHandle, active)
+      return { appHandle, bundleId: active.split(':')[2] }
+    }
+    assert.equal(targets.get(params.appHandle), active)
+    const windowId = 'win-' + selection
+    if (method === 'listWindows') return [{ windowId }]
+    assert.equal(params.windowId, windowId)
+    const page = screens.get(active)
+    if (method === 'getState') return { ...params, snapshotId: 's' + ++snapshot,
+      tree: '[@e' + snapshot + '] button ' + JSON.stringify(page) + ' (clickable)' }
+    assert.equal(method, 'invoke')
+    assert.equal(params.snapshotId, 's' + snapshot)
+    assert.equal(params.elementId, '@e' + snapshot)
+    tapped.push([active, page])
+    screens.set(active, { 签到: '已签', 日历: '本周', 更多: '日历', 本周: '下周', 已签: '完成' }[page])
+    return { dispatched: true }
+  }
+  return { screens, tapped, selected: () => h.calls.filter(c => c.method === 'getApp').map(c => c.params.selector) }
+}
+
+for (const program of [false, true]) {
+  test('cross-app trial, confirmation and replay through ' + (program ? 'cua_run_code' : 'cua'), async t => {
+    const h = host(t, program)
+    const phone = twoApps(h)
+    const back = { ...combined, steps: [...combined.steps, { op: 'open', app }, click('已签', '完成')] }
+    const outcome = await h.call({ action: 'trial', plan: back })
+    assert.equal(outcome.status, 'completed')
+    assert.equal(outcome.learning, 'ask_in_chat')
+    assert.ok(outcome.question.includes(app + '、' + secondApp))
+    assert.equal(outcome.actions, 3)
+    assert.deepEqual(phone.selected(), [app, secondApp, app])
+    assert.deepEqual(phone.tapped, [[app, '签到'], [secondApp, '日历'], [app, '已签']])
+    assert.deepEqual((await h.call({ action: 'find' })).workflows, [])
+    h.event('turn/end')
+    h.event('user/message')
+    const saved = await h.call({ action: 'confirm' })
+    assert.deepEqual(saved.apps, [app, secondApp])
+    const [found] = (await h.call({ action: 'find', app: secondApp, query: '打卡' })).workflows
+    assert.equal(found.app, app)
+    assert.equal(found.revision, saved.revision)
+    assert.equal((await h.call({ action: 'show', app: secondApp, name: '打卡' })).reason, 'not_found')
+    const replay = twoApps(h)
+    const run = await h.call({ action: 'run', app, name: found.name, revision: found.revision,
+      watch: { when: { visible: '签到' }, times: 1 } })
+    assert.equal(run.status, 'completed')
+    assert.deepEqual(replay.tapped, phone.tapped)
+    assert.equal(run.triggers, 1)
+    assert.deepEqual((await h.call({ action: 'show' })).plan, back)
+    assert.doesNotMatch(readFileSync(join(h.dir, 'dsh-deck-workflow/android-workflows.json'), 'utf8'), /win-|app-|snapshot/)
+  })
+}
+
+test('same-named fields in different Android users receive only their explicit runtime parameter', async t => {
+  const h = host(t, true)
+  const copy = app.replace(':0:', ':10:')
+  const input = param => ({ op: 'input', text: '查找', param, expect: { visible: '已填' } })
+  const saved = await h.call({ action: 'save', plan: { ...plan,
+    steps: [input('personal'), { op: 'open', app: copy }, input('work')] } })
+  const request = { action: 'run', app, name: plan.name, revision: saved.revision }
+  const params = { personal: 'private-one', work: 'private-two' }
+  assert.equal((await h.call({ ...request, params: { personal: params.personal } })).reason, 'invalid_parameters')
+  assert.deepEqual(h.calls, [])
+  let handle, snapshot = 0
+  const entered = new Map()
+  h.simulate = (method, args) => {
+    if (method === 'getCapabilities') return { platform: 'android', methods: ['getApp', 'listWindows', 'getState', 'setValue'] }
+    if (method === 'getApp') {
+      handle = args.selector
+      return { appHandle: handle, bundleId: handle.split(':')[2], user: Number(handle.split(':')[1]) }
+    }
+    assert.equal(args.appHandle, handle)
+    if (method === 'listWindows') return [{ windowId: 'same-id' }]
+    assert.equal(args.windowId, 'same-id')
+    if (method === 'getState') return { ...args, snapshotId: 's' + ++snapshot,
+      tree: entered.has(handle) ? 'label "已填"' : '[ref] textbox "查找" (editable)' }
+    assert.equal(method, 'setValue')
+    assert.equal(args.snapshotId, 's' + snapshot)
+    entered.set(handle, args.value)
+    return { dispatched: true }
+  }
+  const result = await h.call({ ...request, params })
+  assert.equal(result.status, 'completed')
+  assert.deepEqual([...entered], [[app, params.personal], [copy, params.work]])
+  assert.doesNotMatch(JSON.stringify(result), /private-/)
+  assert.doesNotMatch(readFileSync(join(h.dir, 'dsh-deck-workflow/android-workflows.json'), 'utf8'), /private-/)
+})
+
+test('stop, turn end, connection or revision change during the second approval cannot send input', async t => {
+  for (const mode of ['stop', 'turn/end', 'switch', 'edit', 'deny']) {
+    const h = host(t)
+    const phone = twoApps(h)
+    const { revision } = await h.call({ action: 'save', plan: combined })
+    const waiting = Promise.withResolvers()
+    const release = Promise.withResolvers()
+    h.select = async id => {
+      if (id !== secondApp) return
+      waiting.resolve()
+      await release.promise
+      if (mode === 'deny') throw Object.assign(new Error('private details'), { code: 'app_denied' })
+    }
+    const pending = h.call({ action: 'run', app, name: plan.name, revision })
+    await Promise.race([waiting.promise, pending.then(result => assert.fail(JSON.stringify(result)))])
+    const status = await h.call({ action: 'status' })
+    assert.equal(status.step, 'steps[1]')
+    assert.equal(status.targetApp, secondApp)
+    if (mode === 'edit') await h.other({ action: 'save', plan: { ...combined, aliases: [] }, revision })
+    if (mode === 'switch') h.scope = { signal: new AbortController().signal }
+    if (mode === 'stop') await h.call({ action: 'stop' })
+    if (mode === 'turn/end') h.event('turn/end')
+    release.resolve()
+    const outcome = await pending
+    assert.equal(outcome.reason, ({ switch: 'connection_changed', edit: 'revision_conflict', deny: 'app_denied' })[mode] ?? 'cancelled')
+    assert.equal(outcome.targetApp, secondApp)
+    assert.equal(h.calls.at(-1).method, 'getApp')
+    assert.deepEqual(phone.tapped, [[app, '签到']])
+    assert.doesNotMatch(JSON.stringify(outcome), /private/)
+  }
+})
+
+test('repair selects the failed app directly and preserves the entry key without replay', async t => {
+  const h = host(t)
+  const phone = twoApps(h)
+  phone.screens.set(secondApp, '更多')
+  const original = { ...combined, steps: [combined.steps[0], { op: 'open', app: secondApp }, combined.steps[2]] }
+  const { revision } = await h.call({ action: 'save', plan: original })
+  const identity = { app, name: plan.name, revision }
+  const failure = await h.call({ action: 'run', ...identity })
+  assert.equal(failure.missingStep, 2)
+  assert.equal(failure.currentApp, secondApp)
+  const fixed = await h.call({ action: 'repair', ...identity, via: ['更多'] })
+  assert.equal(fixed.learning, 'updated')
+  assert.equal(fixed.workflow.app, app)
+  assert.deepEqual(phone.selected(), [app, secondApp, secondApp])
+  assert.deepEqual(phone.tapped, [[app, '签到'], [secondApp, '更多'], [secondApp, '日历']])
+  const updated = await h.call({ action: 'show' })
+  assert.equal(updated.plan.steps[2].text, '更多')
+  assert.notEqual(updated.revision, revision)
+})
+
+test('manual exploration compares exact switches and fresh observations without replay or storing handles', async t => {
+  for (const mode of ['verified', 'wait-until', 'unverified-plan', 'different-user', 'unobserved', 'wrong-handle', 'only-one-action', 'stale-final']) {
+    const h = host(t)
+    const explore = (id, handle, observed) => {
+      const target = { appHandle: handle, windowId: 'w-' + handle }
+      const state = { ...target, snapshotId: 's' }
+      h.receipt('getApp', { selector: id }, { appHandle: handle })
+      h.receipt('getState', target, state)
+      h.receipt('invoke', target, { dispatched: true })
+      if (observed) h.receipt('getState', target, state)
+    }
+    if (mode === 'only-one-action') h.receipt('getApp', { selector: app }, { appHandle: 'a' })
+    else explore(app, 'a', mode !== 'unobserved')
+    explore(mode === 'different-user' ? secondApp.replace(':10:', ':0:') : secondApp,
+      mode === 'wrong-handle' ? 'a' : 'b', true)
+    h.simulate = (method, params) => {
+      assert.equal(method, 'getState')
+      assert.deepEqual(params, { appHandle: 'b', windowId: 'w-b' })
+      return { ...params, snapshotId: 'fresh', tree: mode === 'stale-final' ? 'label "未完成"' : 'label "本周"' }
+    }
+    const candidate = structuredClone(combined)
+    if (mode === 'only-one-action') candidate.steps.shift()
+    if (mode === 'unverified-plan' || mode === 'wait-until') {
+      delete candidate.steps[0].expect
+      candidate.steps.splice(1, 0, mode === 'wait-until' ? { op: 'wait', until: { visible: '已签' } } : { op: 'wait', ms: 50 })
+    }
+    const outcome = await h.call({ action: 'suggest', plan: candidate })
+    if (mode === 'verified' || mode === 'wait-until') {
+      assert.equal(outcome.learning, 'ask_in_chat')
+      assert.ok(outcome.question.includes(app + '、' + secondApp))
+      h.event('user/message')
+      assert.equal((await h.call({ action: 'confirm' })).status, 'saved')
+      assert.deepEqual((await h.call({ action: 'show' })).plan, candidate)
+    } else assert.equal(outcome.reason, 'unverified_exploration', mode)
+    assert.deepEqual(h.calls.map(c => c.method), ['verified', 'wait-until', 'stale-final'].includes(mode) ? ['getState'] : [])
+  }
 })
