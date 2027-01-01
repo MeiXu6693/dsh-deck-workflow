@@ -57,7 +57,7 @@
 
 ## 跨应用执行
 
-从入口 `plan.app` 开始，遇到 `open` 才切换。应用 ID 必须取自设备上 `cua.findApps` 的完整结果，包含 Android 用户编号和包名。下面的示例在两个应用间往返。每次选择均沿用当前会话的应用审批，并重新检查目标窗口。返回已用过的应用时也要重新读取控件。需要配套支持往返切换的 Android CUA（从 `0.1.10-dev.3` 开始）。
+从入口 `plan.app` 开始，遇到 `open` 才切换。应用 ID 必须取自设备上 `cua.findApps` 的完整结果，包含 Android 用户编号和包名。下面的示例在两个应用间往返。每次选择均沿用当前会话的应用审批，并重新检查目标窗口。返回已用过的应用时也要重新读取控件。跨应用流程请搭配 Android CUA `0.1.10` 或更新正式版。
 
 ```json
 {
@@ -101,6 +101,6 @@
 
 ## 开发与发布
 
-使用 Node.js 22 或更高版本。运行 `npm test` 检查流程、宿主接口和归档。查看 [npm 开发通道](https://www.npmjs.com/package/dsh-deck-workflow) 可运行 `npm view dsh-deck-workflow@dev version`。
+使用 Node.js 22 或更高版本。运行 `npm test` 检查流程、宿主接口和归档。运行 `npm view dsh-deck-workflow dist-tags` 可查看 [npm](https://www.npmjs.com/package/dsh-deck-workflow) 上的正式版和开发版。
 
 从 main 推送与 package.json 一致的标签。`vX.Y.Z-dev.N` 发布到 dev 并创建 GitHub 预发布，`vX.Y.Z` 发布到 latest 并创建正式发行版。
